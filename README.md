@@ -3,9 +3,9 @@
 一个可反复演练“备份校验每 10 分钟一班、到点后 3 分钟内补建 Job、前班运行中本班等待、
 满 3 分钟跳过、回执丢失后仍可从集群查回原 Job、并发调度不重不串”的交互演练台。
 
-- 值班员可在页面上：**推进模拟时钟 → 触发调度 → 结束 Job**，并可布置一次性“丢回执”故障、
-  按班次/一键从集群查回 Job。
-- **演练控制库 `drill.db`** 保存模拟时钟、班次状态、调度尝试、事件流。
+- 值班员可在页面上：**推进模拟时钟 → 触发调度 → 选择“成功/失败”结束 Job**，并可布置一次性“丢回执”故障、
+  按班次/一键从集群查回 Job、对写入失败的结束日志做补记。
+- **演练控制库 `drill.db`** 保存模拟时钟、班次状态、调度尝试、事件流与每 Job 唯一的结束日志（`job_finish_records`）。
 - **模拟集群库 `cluster.db`** 独立保存真正的 Job，带幂等唯一键和
   “同一备份库至多一个 RUNNING”的部分唯一索引。
 - 两个库都在 `DATA_DIR`（容器内 `/data`），Compose 用命名卷持久化，重启后接着演练。
@@ -53,7 +53,7 @@ DATA_DIR=./data gunicorn --preload --workers 4 \
 # 核心状态机/并发/重启单测（只用标准库 + 本仓库代码）
 PYTHONPATH=. python3 -m unittest tests.test_drill -v
 
-# 对已启动服务做 18 项 HTTP 端到端核验（含 12 并发、丢回执、超期、查回）
+# 对已启动服务做 30 项 HTTP 端到端核验（含并发调度、并发相反结束、丢回执、超期、查回、写失败补记）
 pip install requests
 BASE_URL=http://127.0.0.1:8000 DATA_DIR=./data python3 scripts/e2e_check.py
 ```
@@ -73,7 +73,11 @@ BASE_URL=http://127.0.0.1:8000 DATA_DIR=./data python3 scripts/e2e_check.py
 | 每班最多一个 Job | 每班一个确定性幂等键 `backup-verify:<repo>:<due_ts>`，集群库 `idempotency_key UNIQUE`；窗口内重试走幂等重放，返回原 Job |
 | 同一备份库不能同时两班运行 | 集群库部分唯一索引 `ux_jobs_one_running_per_repo ON jobs(repo_id) WHERE status='RUNNING'`，加 `BEGIN IMMEDIATE` 内“查占用→插入”，索引做并发兜底 |
 | 并发调度以实际创建时的时间和占用为准 | 调度轮次在控制库 `BEGIN IMMEDIATE` 内**重读模拟时钟**并串行化；最终时间用该值写入 Job，占用以集群创建事务/唯一索引在 INSERT 瞬间裁决（有 24 线程调度 + 20 线程抢占用测试） |
-| 重启后接着演练 | 模拟时钟、班次、事件、故障开关、Job 全部落盘；两个 Engine 均为“每次操作新开短连接”，多 worker/重启无内存状态 |
+| 结束 Job 必须明确选成功/失败 | 页面运行中 Job 提供“结束 · 成功 / 结束 · 失败”两个按钮；API 不再默认 SUCCEEDED，缺省或非法 result 返回 400 |
+| 并发相反结束只认集群首次结果 | 集群 `finish_job` 在 `BEGIN IMMEDIATE` 内幂等翻转，仅第一个请求能改 RUNNING；后续请求（含相反结果）一律报告集群首次写下的 `end_result/ended_ts`，控制库事件流只写一条与之相符的结束记录 |
+| 控制库写失败可重试、可补记 | 集群已结束但控制库结束日志写失败时返回 `503 retryable`；控制库新表 `job_finish_records`（job_id 主键）作为每 Job 唯一日志锚点，刷新/重启后页面提示“可补记”，可单条或一键补记，补记幂等 |
+| 缺结束日志不阻塞下一班 | 同库 RUNNING 占用以集群库为准释放；控制库恢复可写后，下一班在补跑窗口内即可开跑，无需等日志补齐 |
+| 重启后接着演练 | 模拟时钟、班次、事件、故障开关、Job、结束日志全部落盘；启动时把升级前已结束但无日志的 Job 标记为 `MIGRATED` 占位（不伪造历史事件），值班员补记后升级为正式 `BACKFILL` 日志 |
 | 页面按班次显示等待/跳过/已建 | 班次表展示：未到点 / 等待补建 / 等待前班 / 窗口已过待判定 / 已建 / 已跳过，以及回执丢失、查回来源、倒计时、Job 状态与操作 |
 | 回执丢了、补跑到期，仍能查回原 Job | 任意时刻可 `POST /api/shifts/<id>/lookup` 或 `/api/reconcile`，按幂等键直查 `cluster.db`；查到后班次转 `CREATED / LOOKUP`，并保留“曾跳过、超期后查回”标记与事件 |
 
@@ -117,6 +121,28 @@ BASE_URL=http://127.0.0.1:8000 DATA_DIR=./data python3 scripts/e2e_check.py
 
 即使控制库的“跳过”判定已经发生，集群里的原始 Job 行与全部审计事件都不会被删除。
 
+### 结束 Job 的并发与补记语义
+
+```
+值班员点“结束 · 成功/失败”
+  └─► 集群库 BEGIN IMMEDIATE：
+        RUNNING  -> 第一个事务翻转，写下 end_result + ended_ts（模拟时间），transitioned=true
+        已结束   -> 不改写，原样返回首次结果，transitioned=false
+  └─► 控制库 BEGIN IMMEDIATE：
+        job_finish_records 按 job_id 幂等插入（每 Job 至多一条）
+        + 事件流写唯一一条结束记录（消息内含集群结果与模拟结束时间）
+```
+
+- 同一 Job 并发/重复收到**相反**结束请求时，只有一个请求能翻转集群；
+  其余请求拿到的 `reported_result` 恒等于集群首次结果，`conflict=true` 提示被忽略，
+  事件流不会出现“又成功又失败”的两条记录。
+- 集群翻转已提交、控制库日志却写失败（磁盘只读/I/O 错误等）：接口返回
+  `503 {"error":"control_log_write_failed","retryable":true}`，集群结果不受影响；
+  页面横幅与集群 Job 表提示“可补记”，刷新页面或服务重启后入口仍在。
+- 控制库 `job_finish_records` 是结束日志的幂等锚点；升级前已结束的旧 Job 在启动时
+  先得到 `MIGRATED` 占位行（不补造历史事件），值班员补记后升级为 `BACKFILL` 正式行。
+- 同库能否开下一班只看集群库的 RUNNING 占用，与控制库结束日志是否补齐无关。
+
 ---
 
 ## 4. HTTP API 一览
@@ -128,7 +154,9 @@ BASE_URL=http://127.0.0.1:8000 DATA_DIR=./data python3 scripts/e2e_check.py
 | `GET /api/cluster/jobs?repo_id=` | **直接读集群库**，核对集群原始 Job |
 | `POST /api/clock/advance` | body `{"seconds": 60}`，只允许正整数（≤86400） |
 | `POST /api/scheduler/run` | body 可选 `{"repo_id":"repo-alpha"}`；不传 = 全部库 |
-| `POST /api/jobs/<job_id>/finish` | body 可选 `{"result":"SUCCEEDED"}` |
+| `POST /api/jobs/<job_id>/finish` | body **必传** `{"result":"SUCCEEDED"|"FAILED"}`；集群已结束时返回原结果与 `conflict/transitioned` 标记；控制库写失败返回 `503` 且 `retryable=true` |
+| `POST /api/jobs/<job_id>/backfill` | 对“集群已结束、控制库缺结束日志”的 Job 补记（幂等，可跨重启） |
+| `POST /api/jobs/backfill-pending` | 一键补记所有待补记的结束日志 |
 | `POST /api/faults/lost-receipt` | `{"repo_id":"...","armed":true}`，一次性故障布置/取消 |
 | `POST /api/shifts/<id>/lookup` | 按幂等键从集群查回单个班的原 Job |
 | `POST /api/reconcile` | 一键查回所有 `pending_lost_receipt=1` 的班 |
@@ -151,7 +179,7 @@ curl -X POST $B/api/scheduler/run  -H 'Content-Type: application/json' -d '{"rep
 
 # 路径 B：丢回执 → 补跑到期 → 查回原 Job
 # 先结束路径 A 里仍在运行的 J1（用上面 /api/state 查到的 cluster_job_id）
-curl -X POST $B/api/jobs/<J1_ID>/finish -H 'Content-Type: application/json' -d '{}'
+curl -X POST $B/api/jobs/<J1_ID>/finish -H 'Content-Type: application/json' -d '{"result":"SUCCEEDED"}'
 curl -X POST $B/api/clock/advance -H 'Content-Type: application/json' -d '{"seconds":360}'  # 到 10:20
 curl -X POST $B/api/faults/lost-receipt -H 'Content-Type: application/json' \
      -d '{"repo_id":"repo-alpha","armed":true}'
@@ -182,7 +210,7 @@ curl "$B/api/cluster/jobs?repo_id=repo-alpha"   # 集群原始行始终都在
 │   ├── templates/index.html   # 演练台页面
 │   └── static/{styles.css,app.js}
 ├── tests/test_drill.py        # 12 项单测/并发竞争/重启测试
-└── scripts/e2e_check.py       # 18 项 HTTP 端到端核验
+└── scripts/e2e_check.py       # 30 项 HTTP 端到端核验
 ```
 
 ---
@@ -192,54 +220,51 @@ curl "$B/api/cluster/jobs?repo_id=repo-alpha"   # 集群原始行始终都在
 实测环境：本沙箱 Debian、Python 3.11.2、SQLite 3.40.1、Node v22.23.4；
 宿主机原本没有 pip/Flask，已在独立目录安装 Flask 3.1.3、gunicorn 27.0.1、requests 用于实测。
 
-### 6.1 核心测试：12/12 通过
+### 6.1 核心测试：20/20 通过
 
 ```
 $ PYTHONPATH=/tmp/pylibs:/workspace python3 -m unittest tests.test_drill -v
-test_shifts_generated_and_clock_persists ... ok
-test_happy_path_one_job_per_shift ... ok
-test_different_repos_can_run_in_parallel ... ok
-test_wait_previous_then_create_within_window ... ok
-test_create_allowed_one_second_before_deadline ... ok
-test_busy_until_full_3min_then_skip ... ok
-test_idle_trigger_after_deadline_skips_window_expired ... ok
-test_lost_then_idempotent_retry_within_window ... ok
-test_lost_expire_then_lookup_after_restart ... ok
-test_parallel_scheduler_same_shift_creates_one_job ... ok      # 24 线程并发同一轮调度
-test_cluster_occupancy_hard_constraint_race ... ok             # 20 线程抢同库 RUNNING 名额
-test_same_idempotency_key_race_single_row ... ok
+...（前 12 项原有用例全部保留并适配新签名）...
+test_finish_requires_explicit_result ... ok
+test_finish_success_and_failed_results_persist ... ok
+test_concurrent_opposite_finish_keeps_first_result_and_single_event ... ok  # 成功/失败并发
+test_later_request_reports_original_result_no_new_event ... ok
+test_control_write_failure_then_backfill_after_recovery ... ok               # 写失败后补记
+test_missing_control_log_does_not_block_next_shift_in_window ... ok
+test_backfill_survives_restart_and_legacy_migration ... ok                   # 重启+MIGRATED
+test_backfill_all_pending_covers_migrated_placeholder ... ok
 ----------------------------------------------------------------------
-Ran 12 tests in 1.796s — OK
+Ran 20 tests — OK
 ```
 
-其中：20 个不同幂等键并发建同库 Job，恰好 1 个成功、19 个收到 `RepoOccupied`；
-12 个同幂等键并发只产生 1 行 Job；丢回执 + 超期 + 查回后**新建第二个 Engine
-指向同一批文件**，时钟（`T0+240`）与 `CREATED/LOOKUP` 状态都在。
+其中：20 个混合 SUCCEEDED/FAILED 并发请求打同一 Job，集群仅翻转 1 次、
+控制库仅 1 条结束日志、事件流仅 1 条结束记录，所有响应报告同一首次结果；
+另用 30 线程分两轮压测，第二轮 10 个请求不会新增任何记录。
 
-### 6.2 HTTP 端到端：18/18 通过（gunicorn `--preload --workers 4`）
+### 6.2 HTTP 端到端：30/30 通过（gunicorn `--preload --workers 4`）
 
 按 Docker 的同一 WSGI 入口和多 worker 模型在 `127.0.0.1:8765` 实跑
-（全新 `DATA_DIR=/tmp/drill-e2e2`），关键输出：
+（全新 `DATA_DIR=/tmp/drill-e2e`），除原有的并发调度/丢回执/超期/查回用例外，
+结束相关的关键输出：
 
 ```
-[PASS] 12 个并发调度请求全部成功 -- ok=12/12
-[PASS] 并发后 beta 第 1 班只建出 1 个 Job -- jobs=['job-c9109bd55b6c']
-[PASS] alpha 10:00 班正常创建 -- job-0813873e4659
-[PASS] 10:10 班等待前班 -- bucket=blocked blocked=job-0813873e4659
-[PASS] 前班一直运行、满 3 分钟后本班跳过 -- SKIPPED/BUSY_TIMEOUT
-[PASS] 调度端收到一次回执丢失
-[PASS] 丢回执后班次保持 WAITING 且 pending=1
-[PASS] 集群侧实际已创建出运行中的 Job（调度端不知道 ID） -- job-4b86be442476
-[PASS] 丢回执故障仅生效一次后自动撤防
-[PASS] 补跑也到期后标记跳过且保留丢回执线索 -- SKIPPED/LOST_RECEIPT_EXPIRED/pending=1
-[PASS] 查回 ... job_id == 集群原 Job job-4b86be442476, was_skipped=True
-[PASS] 查回后 ... CREATED / LOOKUP / recovered_after_skip=1
-[PASS] 直接读 cluster.db 能查到原 Job 行
-       -- ('job-4b86be442476','RUNNING','backup-verify:repo-alpha:1795659600')
-[PASS] 10:30 班被查回的运行中 Job 挡住
-[PASS] 前班结束后在 3 分钟窗口内补建成功 -- job-d0e04d130471
-共 18 项检查，失败 0 项 — ALL E2E CHECKS PASSED
+[PASS] 结束接口返回集群首次结果与显式选择一致
+[PASS] 相反结束请求被忽略并报告集群原结果
+[PASS] 重复结束请求幂等且不重复写事件
+[PASS] 并发相反结束：仅一次翻转且全部报告集群首次结果 -- transitioned=1 reported={'FAILED'}
+[PASS] 事件流只有一条与集群结果相符的结束记录 -- events=1
+[PASS] 控制库写失败时返回 503 且标记 retryable
+[PASS] 写失败后集群结果仍落盘为 FAILED
+[PASS] 页面状态识别出待补记的结束日志
+[PASS] 恢复后补记成功且以集群首次结果为准
+[PASS] 补记接口幂等，不重复写日志
+[PASS] 补记后待补记计数清零
+[PASS] 补记只产生一条结束事件
+共 30 项检查，失败 0 项 — ALL E2E CHECKS PASSED
 ```
+
+另用独立服务实测“写失败 → 恢复 → 不补日志先开下一班 → 再补记”的完整顺序
+（`/tmp/retry_check.py`，10 项断言全过），确认补跑窗口不被缺失的结束日志阻塞。
 
 ### 6.3 重启后接着演练：通过
 
@@ -251,12 +276,14 @@ Ran 12 tests in 1.796s — OK
 [PASS] cluster.db 中查回的原始 Job 重启后仍在，alpha 共 3 个 Job
 ```
 
-### 6.4 页面渲染：jsdom 23 项断言通过
+### 6.4 页面渲染：jsdom 16 项断言通过
 
 用 jsdom 加载真实 `index.html/app.js`，喂入真实 `/api/state` 以及人为构造的
-“等待前班 / 窗口已过 / 回执丢失 / 超期跳过後查回 / 未到点”全分支状态：
-时钟、2 张库卡片、班次表、集群 Job 表、事件流、丢失横幅、12 类关键文案、
-筛选切换和全部按钮处理函数均无 JS 运行时错误。`node --check app.js` 也通过。
+“运行中 Job / 已结束缺结束日志 / 已记录 / 待补记横幅”状态：成功/失败双按钮接线、
+补记按钮、横幅计数、集群 Job 表的日志状态、事件流、显式 `result` 请求体、
+`/backfill` 调用均无 JS 运行时错误。`node --check app.js` 也通过。
+（注：jsdom 的 `outside-only` 模式不编译内联 `onclick` 属性，交互断言通过
+直接调用页面暴露的 `window.finishJob/backfillJob` 完成，属性接线由 DOM 断言覆盖。）
 
 ### 6.5 Docker 制品的核对
 
@@ -272,7 +299,7 @@ Ran 12 tests in 1.796s — OK
 
 1. **本沙箱没有安装/运行 Docker（也无 Podman/nerdctl，无 `/var/run/docker.sock`）**，
    因此我无法在这里字面执行 `docker compose up --build`。已做到的最大等价验证是：
-   用相同的 Python 3.11 依赖与完全相同的 gunicorn 多 worker 启动行跑通 18 项 HTTP 核验，
+   用相同的 Python 3.11 依赖与完全相同的 gunicorn 多 worker 启动行跑通 30 项 HTTP 核验，
    并静态校验 Compose YAML / healthcheck。交付到有 Docker 的环境后，
    `docker compose up --build` 应为一条命令成功；若构建有网络镜像问题可改用国内 pip 源。
 2. 这是**演练/教学工具**：没有登录鉴权、没有多用户权限隔离，定位为本机或可信内网使用。

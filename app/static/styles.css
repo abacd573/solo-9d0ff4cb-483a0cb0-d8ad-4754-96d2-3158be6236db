@@ -69,10 +69,19 @@ h2 { font-size: 15px; margin: 0; }
 .btn.danger-outline:hover { background: #fef2f2; }
 .btn.ghost { border-color: transparent; color: var(--muted); }
 .btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
+.btn.ok { background: var(--green); border-color: var(--green); color: #fff; }
+.btn.ok:hover { background: #047857; border-color: #047857; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
+.finish-group { display: inline-flex; gap: 5px; margin-left: 4px; flex-wrap: wrap; }
 
 .lost-banner {
   background: var(--red-bg); border: 1px solid #fca5a5; color: var(--red);
+  padding: 10px 14px; border-radius: 10px; margin-bottom: 16px;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+  font-weight: 600;
+}
+.backfill-banner {
+  background: var(--amber-bg); border: 1px solid #fcd34d; color: var(--amber);
   padding: 10px 14px; border-radius: 10px; margin-bottom: 16px;
   display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
   font-weight: 600;

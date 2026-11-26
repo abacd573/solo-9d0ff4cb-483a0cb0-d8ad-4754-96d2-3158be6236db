@@ -37,6 +37,23 @@ class ValidationError(Exception):
     pass
 
 
+class ControlLogWriteFailed(Exception):
+    """集群侧 Job 已结束并提交，但控制库结束日志写入失败。
+
+    集群的结果与模拟结束时间已是真相，控制库这条日志可以在任意时候补记
+    （刷新页面/重启后仍可从网页重试），因此本异常被标记为“可重试”。
+    """
+
+    def __init__(self, job_id: str, result: str, ended_ts: int):
+        super().__init__(
+            f"Job {job_id} 已在集群结束为 {result}（模拟结束时间 {ended_ts}），"
+            "但控制库结束日志写入失败，可在控制库恢复后重试补记"
+        )
+        self.job_id = job_id
+        self.result = result
+        self.ended_ts = ended_ts
+
+
 SKIP_REASON_TEXT = {
     "WINDOW_EXPIRED": "超过 3 分钟补建窗口，且无运行中占用",
     "BUSY_TIMEOUT": "前一班 Job 一直运行，等满 3 分钟仍未结束，跳过本班",
@@ -61,6 +78,7 @@ class Engine:
         self.store.init_schema()
         self.cluster.init_schema()
         self._ensure_all_shifts()
+        self._backfill_legacy_finished_jobs()
 
     # ------------------------------------------------------------------ utils
     def _ensure_shifts_locked(
@@ -515,37 +533,216 @@ class Engine:
         return {"recovered": recovered, "not_found": not_found, "state": self.state()}
 
     # ------------------------------------------------------------------ jobs
-    def finish_job(self, job_id: str, result: str = "SUCCEEDED") -> dict[str, Any]:
+    def _write_finish_record_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        job: dict[str, Any],
+        origin: str,
+    ) -> bool:
+        """在控制库事务内幂等写下 Job 结束日志 + 唯一一条结束事件。
+
+        以集群首次写下的 end_result / ended_ts 为准。
+        返回是否本次新插入（False = 日志早已存在，不重复写事件）。
+        """
+        job_id = job["job_id"]
+        result = job["end_result"]
+        ended_ts = int(job["ended_ts"])
+        existing = conn.execute(
+            "SELECT origin FROM job_finish_records WHERE job_id=?", (job_id,)
+        ).fetchone()
+        if existing is not None and existing["origin"] != "MIGRATED":
+            # 正式日志已在：幂等，不重复写事件
+            return False
+
+        # MIGRATED 只是启动迁移的占位行，补记时升级为正式 BACKFILL 行
+        conn.execute(
+            "INSERT INTO job_finish_records(job_id, repo_id, end_result, ended_ts, origin) "
+            "VALUES(?, ?, ?, ?, ?) "
+            "ON CONFLICT(job_id) DO UPDATE SET "
+            "repo_id=excluded.repo_id, end_result=excluded.end_result, "
+            "ended_ts=excluded.ended_ts, origin=excluded.origin, "
+            "real_at=datetime('now')",
+            (job_id, job["repo_id"], result, ended_ts, origin),
+        )
+        # 引用该 Job 作为“前班占用”的等待班次解除引用
+        conn.execute(
+            "UPDATE shifts SET blocked_by_job_id=NULL WHERE blocked_by_job_id=?",
+            (job_id,),
+        )
+        level = "success" if result == "SUCCEEDED" else "warn"
+        if origin == "LIVE":
+            message = (
+                f"值班员结束 Job {job_id}，结果 {result}（模拟结束时间 sim_ts={ended_ts}）；"
+                "同库后续班次现在可以补建"
+            )
+        else:
+            message = (
+                f"补记 Job {job_id} 的结束日志：集群早已结束为 {result}"
+                f"（模拟结束时间 sim_ts={ended_ts}），以集群首次写下的结果为准"
+            )
+        self.store.add_event(
+            conn, sim_ts=ended_ts, level=level, repo_id=job["repo_id"], message=message
+        )
+        return True
+
+    def finish_job(self, job_id: str, result: str) -> dict[str, Any]:
+        """值班员在网页上明确选择 SUCCEEDED / FAILED 结束 Job。
+
+        并发/重复语义：
+        - 集群侧 finish_job 本身幂等：仅 RUNNING 行会被翻转，返回 transitioned 标记；
+        - 集群已结束的 Job，一律以集群首次写下的结果和模拟结束时间为准，
+          后续请求（即便选择相反结果）只报告原结果，控制库事件流只写一条；
+        - 集群翻转成功但控制库日志写入失败 -> 抛 ControlLogWriteFailed（可重试补记）。
+        """
         if result not in ("SUCCEEDED", "FAILED"):
-            raise ValidationError("result 只能是 SUCCEEDED 或 FAILED")
+            raise ValidationError("result 只能是 SUCCEEDED 或 FAILED，请在页面上明确选择")
         before = self.cluster.get_job(job_id)
         if before is None:
             raise NotFound(f"集群 Job {job_id} 不存在")
 
         now = self.store.get_sim_now()
-        job = self.cluster.finish_job(job_id, now, result)
+        # 集群事务裁决：只有第一个到达的结束请求能翻转 RUNNING，并写下 ended_ts
+        job, transitioned = self.cluster.finish_job(job_id, now, result)
+        job = dict(job)
+        transitioned = bool(transitioned)
+
+        if transitioned:
+            origin = "LIVE"
+            reported = result
+            conflict = False
+        else:
+            # 集群早已结束（并发相反请求/重复请求/重启后的旧 Job）：以集群原结果为准
+            origin = "BACKFILL"
+            reported = job["end_result"]
+            conflict = result != job["end_result"]
 
         conn = self.store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            # 引用该 Job 作为“前班占用”的等待班次解除引用
-            conn.execute(
-                "UPDATE shifts SET blocked_by_job_id=NULL "
-                "WHERE blocked_by_job_id=?",
-                (job_id,),
-            )
-            level = "success" if result == "SUCCEEDED" else "warn"
-            self.store.add_event(
-                conn,
-                sim_ts=now,
-                level=level,
-                repo_id=job["repo_id"] if job else None,
-                message=f"值班员结束 Job {job_id}，集群状态置为 {result}；同库后续班次现在可以补建",
-            )
+            inserted = self._write_finish_record_locked(conn, job=job, origin=origin)
             conn.execute("COMMIT")
+        except Exception as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            # 集群结果已落盘且不可变，控制库日志可事后补记
+            raise ControlLogWriteFailed(job_id, job["end_result"], int(job["ended_ts"])) from exc
         finally:
             conn.close()
-        return {"job": job, "state": self.state()}
+
+        return {
+            "job": {k: v for k, v in job.items() if k != "transitioned"},
+            "transitioned": transitioned,
+            "reported_result": reported,
+            "requested_result": result,
+            "conflict": conflict,
+            "record_inserted": inserted,
+            "state": self.state(),
+        }
+
+    def backfill_finish(self, job_id: str) -> dict[str, Any]:
+        """对“集群已结束、控制库缺结束日志”的 Job 补记一条日志（幂等，可跨重启）。"""
+        job = self.cluster.get_job(job_id)
+        if job is None:
+            raise NotFound(f"集群 Job {job_id} 不存在")
+        if job["status"] == "RUNNING":
+            raise ValidationError(f"Job {job_id} 仍在运行，尚未结束，无需补记")
+
+        conn = self.store.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT origin FROM job_finish_records WHERE job_id=?", (job_id,)
+            ).fetchone()
+            # MIGRATED 只是启动占位，不算“已正式记录”
+            already = row is not None and row["origin"] != "MIGRATED"
+            inserted = self._write_finish_record_locked(conn, job=job, origin="BACKFILL")
+            conn.execute("COMMIT")
+        except Exception as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise ControlLogWriteFailed(
+                job_id, job["end_result"], int(job["ended_ts"])
+            ) from exc
+        finally:
+            conn.close()
+
+        return {
+            "job": job,
+            "record_inserted": inserted,
+            "already_recorded": already,
+            "state": self.state(),
+        }
+
+    def backfill_all_pending(self) -> dict[str, Any]:
+        """一键补记所有“集群已结束但控制库缺正式日志”的 Job（含 MIGRATED 占位）。"""
+        recorded = self.store.list_formal_finish_record_ids()
+        pending = [
+            j for j in self.cluster.list_jobs(1000)
+            if j["status"] != "RUNNING" and j["job_id"] not in recorded
+        ]
+        backfilled: list[str] = []
+        conn = self.store.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = self.store.get_sim_now()
+            for job in pending:
+                if self._write_finish_record_locked(conn, job=job, origin="BACKFILL"):
+                    backfilled.append(job["job_id"])
+            if backfilled:
+                self.store.add_event(
+                    conn,
+                    sim_ts=now,
+                    level="warn",
+                    message=f"一键补记 {len(backfilled)} 条集群已结束但控制库缺失的结束日志",
+                )
+            conn.execute("COMMIT")
+        except Exception as exc:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise ControlLogWriteFailed("", "", 0) from exc
+        finally:
+            conn.close()
+        return {"backfilled": backfilled, "state": self.state()}
+
+    def _backfill_legacy_finished_jobs(self) -> None:
+        """启动迁移：升级前已结束、但新表中没有结束日志的 Job，先占位标记 MIGRATED。
+
+        不补造历史事件（当时没有事件就是没有）；这些 Job 在页面上会提示
+        “结束日志缺失”，值班员可随时点补记，补记时才写下一条事件流记录。
+        """
+        recorded = self.store.list_finish_record_ids()
+        legacy = [
+            j for j in self.cluster.list_jobs(1000)
+            if j["status"] != "RUNNING" and j["job_id"] not in recorded
+        ]
+        if not legacy:
+            return
+        conn = self.store.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for job in legacy:
+                conn.execute(
+                    "INSERT OR IGNORE INTO job_finish_records"
+                    "(job_id, repo_id, end_result, ended_ts, origin) "
+                    "VALUES(?, ?, ?, ?, 'MIGRATED')",
+                    (job["job_id"], job["repo_id"], job["end_result"], int(job["ended_ts"])),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------ reset
     def reset(self) -> dict[str, Any]:
@@ -600,6 +797,23 @@ class Engine:
 
         jobs = self.cluster.list_jobs(1000)
         jobs_by_id = {j["job_id"]: j for j in jobs}
+        finish_records = self.store.list_finish_record_ids()
+        # MIGRATED 是升级占位，页面仍提示“可补记”；需要单独取 origin
+        conn2 = self.store.connect()
+        try:
+            migrated_rows = conn2.execute(
+                "SELECT job_id FROM job_finish_records WHERE origin='MIGRATED'"
+            ).fetchall()
+        finally:
+            conn2.close()
+        migrated_ids = {r["job_id"] for r in migrated_rows}
+        for j in jobs:
+            j["control_log_recorded"] = j["job_id"] in finish_records
+            # MIGRATED 占位不算“已补记”，仍允许值班员补一条正式事件
+            j["finish_pending_backfill"] = (
+                j["status"] != "RUNNING"
+                and (j["job_id"] not in finish_records or j["job_id"] in migrated_ids)
+            )
 
         shifts: list[dict[str, Any]] = []
         stats = {"created": 0, "waiting": 0, "skipped": 0, "upcoming": 0,
@@ -644,6 +858,8 @@ class Engine:
 
         running_jobs = [j for j in jobs if j["status"] == "RUNNING"]
         stats["running_jobs"] = len(running_jobs)
+        pending_backfill = [j["job_id"] for j in jobs if j["finish_pending_backfill"]]
+        stats["finish_pending_backfill"] = len(pending_backfill)
 
         return {
             "ok": True,
@@ -657,5 +873,6 @@ class Engine:
             "shifts": shifts,
             "running_jobs": running_jobs,
             "recent_jobs": jobs[:30],
+            "finish_pending_jobs": pending_backfill,
             "events": self.store.list_events(50),
         }

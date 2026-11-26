@@ -67,6 +67,18 @@ CREATE TABLE IF NOT EXISTS events (
     message  TEXT NOT NULL,
     real_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Job 结束在控制库的“落地日志”：每个 Job 至多一条（主键即 job_id）。
+-- 集群已结束但此表缺行，说明当时控制库写入失败，可事后补记（含刷新/重启后）。
+CREATE TABLE IF NOT EXISTS job_finish_records (
+    job_id       TEXT PRIMARY KEY,
+    repo_id      TEXT NOT NULL,
+    end_result   TEXT NOT NULL CHECK (end_result IN ('SUCCEEDED','FAILED')),
+    ended_ts     INTEGER NOT NULL,          -- 以集群首次写下的模拟结束时间为准
+    origin       TEXT NOT NULL DEFAULT 'LIVE'
+                 CHECK (origin IN ('LIVE','BACKFILL','MIGRATED')),
+    real_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -149,5 +161,35 @@ class Store:
                 "SELECT * FROM events ORDER BY id DESC LIMIT ?", (int(limit),)
             ).fetchall()
             return [{k: r[k] for k in r.keys()} for r in rows]
+        finally:
+            conn.close()
+
+    # ---- job finish records -------------------------------------------------
+    def get_finish_record(self, job_id: str) -> dict | None:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM job_finish_records WHERE job_id=?", (job_id,)
+            ).fetchone()
+            return {k: row[k] for k in row.keys()} if row else None
+        finally:
+            conn.close()
+
+    def list_finish_record_ids(self) -> set[str]:
+        conn = self.connect()
+        try:
+            rows = conn.execute("SELECT job_id FROM job_finish_records").fetchall()
+            return {r["job_id"] for r in rows}
+        finally:
+            conn.close()
+
+    def list_formal_finish_record_ids(self) -> set[str]:
+        """已有正式结束日志（LIVE/BACKFILL）的 Job ID；MIGRATED 占位不算。"""
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                "SELECT job_id FROM job_finish_records WHERE origin != 'MIGRATED'"
+            ).fetchall()
+            return {r["job_id"] for r in rows}
         finally:
             conn.close()

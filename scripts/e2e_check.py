@@ -124,7 +124,21 @@ def main() -> int:
     check("跳过时没有给第2班建 Job", s2["cluster_job_id"] is None)
 
     # 结束前班，推进到 10:20
-    post(f"/api/jobs/{job0}/finish", {"result": "SUCCEEDED"})
+    r = post(f"/api/jobs/{job0}/finish", {"result": "SUCCEEDED"})
+    check("结束接口返回集群首次结果与显式选择一致",
+          r["reported_result"] == "SUCCEEDED" and r["transitioned"] is True
+          and r["job"]["status"] == "SUCCEEDED")
+    # 重复/相反请求：不再翻转，只报告原结果，且不新增结束事件
+    events_before = len(state()["events"])
+    r2 = post(f"/api/jobs/{job0}/finish", {"result": "FAILED"})
+    check("相反结束请求被忽略并报告集群原结果",
+          r2["transitioned"] is False and r2["conflict"] is True
+          and r2["reported_result"] == "SUCCEEDED"
+          and r2["job"]["status"] == "SUCCEEDED")
+    r3 = post(f"/api/jobs/{job0}/finish", {"result": "SUCCEEDED"})
+    check("重复结束请求幂等且不重复写事件",
+          r3["transitioned"] is False and r3["record_inserted"] is False
+          and len(state()["events"]) == events_before)
     post("/api/clock/advance", {"seconds": 360})
 
     # ---------- 5) 丢回执：布置一次性故障后调度 10:20 班 ----------
@@ -190,9 +204,28 @@ def main() -> int:
     check("10:30 班被查回的运行中 Job 挡住",
           s4["bucket"] == "blocked" and s4["blocked_by_job_id"] == original_id)
     post("/api/clock/advance", {"seconds": 120})   # 10:32 < 10:33 截止
-    post(f"/api/jobs/{original_id}/finish")
-    r = post("/api/scheduler/run", {"repo_id": ALPHA})
-    s4 = shift_by_seq(r["state"], 4)
+    # 并发相反结束：成功/失败同时打，只有一个能翻转，事件流只一条
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fin_resp = list(pool.map(
+            lambda res: requests.post(f"{BASE}/api/jobs/{original_id}/finish",
+                                      json={"result": res}, timeout=30).json(),
+            ["SUCCEEDED", "FAILED", "SUCCEEDED", "FAILED"],
+        ))
+    cluster_job = next(j for j in cluster_jobs(ALPHA) if j["job_id"] == original_id)
+    reported = {r.get("reported_result") for r in fin_resp if r.get("ok")}
+    transitioned = sum(1 for r in fin_resp if r.get("transitioned"))
+    check("并发相反结束：仅一次翻转且全部报告集群首次结果",
+          transitioned == 1 and reported == {cluster_job["status"]},
+          f"transitioned={transitioned} reported={reported} cluster={cluster_job['status']}")
+    finish_events = [e for e in state()["events"]
+                     if original_id in e["message"]
+                     and (e["message"].startswith("值班员结束")
+                          or e["message"].startswith("补记"))]
+    check("事件流只有一条与集群结果相符的结束记录",
+          len(finish_events) == 1 and cluster_job["status"] in finish_events[0]["message"],
+          f"events={len(finish_events)}")
+    post("/api/scheduler/run", {"repo_id": ALPHA})
+    s4 = shift_by_seq(state(), 4)
     check("前班结束后在 3 分钟窗口内补建成功",
           s4["status"] == "CREATED" and s4["job_source"] == "RECEIPT",
           s4.get("cluster_job_id"))
@@ -202,6 +235,61 @@ def main() -> int:
     print("\n===== 终态 =====")
     print("sim_now_ts:", st["sim_now_ts"], "stats:", st["stats"])
     print("alpha jobs:", [(j["job_id"], j["status"]) for j in cluster_jobs(ALPHA)])
+
+    # ---------- 9) 控制库写入失败 -> 503 retryable -> 恢复后网页补记 ----------
+    if DATA_DIR and os.environ.get("SKIP_WRITE_FAILURE_TEST") != "1":
+        import stat as stat_mod
+        ctl = os.path.join(DATA_DIR, "drill.db")
+        # beta 再建一个运行中 Job 用于制造“结束时控制库写失败”
+        post("/api/clock/advance", {"seconds": 600})
+        r = post("/api/scheduler/run", {"repo_id": BETA})
+        beta_job = shift_by_seq(r["state"], 2, BETA)["cluster_job_id"]
+        if beta_job is None:  # beta 第 2 班可能未到点，取当前运行中的 beta Job
+            beta_job = next(
+                j["job_id"] for j in cluster_jobs(BETA) if j["status"] == "RUNNING"
+            )
+
+        # 让控制库文件（含 WAL/SHM）只读（目录仍可写），写入应失败；集群不受影响
+        ctl_files = [ctl, ctl + "-wal", ctl + "-shm"]
+        ro_mode = stat_mod.S_IRUSR | stat_mod.S_IRGRP | stat_mod.S_IROTH
+        rw_mode = stat_mod.S_IRUSR | stat_mod.S_IWUSR | stat_mod.S_IRGRP | stat_mod.S_IROTH
+        for f in ctl_files:
+            if os.path.exists(f):
+                os.chmod(f, ro_mode)
+        try:
+            resp = requests.post(f"{BASE}/api/jobs/{beta_job}/finish",
+                                 json={"result": "FAILED"}, timeout=20)
+            body = resp.json()
+            check("控制库写失败时返回 503 且标记 retryable",
+                  resp.status_code == 503 and body.get("retryable") is True
+                  and body.get("error") == "control_log_write_failed",
+                  f"status={resp.status_code} body={body}")
+        finally:
+            for f in ctl_files:
+                if os.path.exists(f):
+                    os.chmod(f, rw_mode)
+
+        # 集群侧已结束为 FAILED，控制库缺日志，状态里应提示待补记
+        cj = next(j for j in cluster_jobs(BETA) if j["job_id"] == beta_job)
+        check("写失败后集群结果仍落盘为 FAILED", cj["status"] == "FAILED", str(cj))
+        st = state()
+        pending_job = next(j for j in st["recent_jobs"] if j["job_id"] == beta_job)
+        check("页面状态识别出待补记的结束日志",
+              pending_job["finish_pending_backfill"] is True
+              and st["stats"]["finish_pending_backfill"] >= 1)
+
+        # 控制库恢复可写后，从网页补记（幂等），事件流只补一条
+        bf = post(f"/api/jobs/{beta_job}/backfill")
+        check("恢复后补记成功且以集群首次结果为准",
+              bf["record_inserted"] is True and bf["job"]["end_result"] == "FAILED")
+        bf2 = post(f"/api/jobs/{beta_job}/backfill")
+        check("补记接口幂等，不重复写日志", bf2["record_inserted"] is False)
+        st = state()
+        check("补记后待补记计数清零",
+              all(not j["finish_pending_backfill"] for j in st["recent_jobs"]))
+        bf_events = [e for e in st["events"]
+                     if beta_job in e["message"] and "补记" in e["message"]]
+        check("补记只产生一条结束事件", len(bf_events) == 1, str(bf_events))
 
     print(f"\n共 {checks} 项检查，失败 {len(failures)} 项")
     if failures:

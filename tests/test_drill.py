@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -97,7 +98,7 @@ class TestWaitingAndSkip(DrillTestBase):
 
         self.eng.advance_clock(90)    # 10:11:30，距截止 10:13 还有 90s
         j0 = self._first_job_id()
-        self.eng.finish_job(j0)
+        self.eng.finish_job(j0, "SUCCEEDED")
         out = self.eng.run_scheduling(REPO)
         self.assertEqual(len(out["created"]), 1)
         self.assertEqual(out["created"][0]["source"], "RECEIPT")
@@ -115,7 +116,7 @@ class TestWaitingAndSkip(DrillTestBase):
         self.eng.advance_clock(179 + 600)  # T1+179 = deadline1 - 1s? no:
         # 当前 T0+779，正是第 2 班截止 T0+780 的前一秒
         self.assertEqual(self.eng.store.get_sim_now(), T0 + 779)
-        self.eng.finish_job(self._first_job_id())
+        self.eng.finish_job(self._first_job_id(), "SUCCEEDED")
         out = self.eng.run_scheduling(REPO)
         self.assertEqual(len(out["created"]), 1)
 
@@ -275,6 +276,204 @@ class TestConcurrency(DrillTestBase):
         rows = [j for j in cdb.list_jobs(100) if j["idempotency_key"] == "same-key"]
         self.assertEqual(len(rows), 1)
         self.assertEqual(len(ids), 1)
+
+
+class TestFinishSemantics(DrillTestBase):
+    """结束 Job：显式成功/失败、并发相反请求只认集群首次结果、写失败可补记。"""
+
+    def _running_job_id(self) -> str:
+        self.eng.run_scheduling(REPO)
+        return self.shift(1)["cluster_job_id"]
+
+    def _finish_events(self, job_id: str) -> list[dict]:
+        conn = self.eng.store.connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE message LIKE ? ORDER BY id",
+                (f"%{job_id}%",),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def test_finish_requires_explicit_result(self):
+        jid = self._running_job_id()
+        with self.assertRaises(Exception):
+            self.eng.finish_job(jid, "MAYBE")  # 非法结果
+        # 非法结果不得翻转集群状态
+        self.assertEqual(self.eng.cluster.get_job(jid)["status"], "RUNNING")
+
+    def test_finish_success_and_failed_results_persist(self):
+        jid = self._running_job_id()
+        out = self.eng.finish_job(jid, "FAILED")
+        self.assertTrue(out["transitioned"])
+        job = self.eng.cluster.get_job(jid)
+        self.assertEqual(job["status"], "FAILED")
+        self.assertEqual(job["end_result"], "FAILED")
+        self.assertEqual(job["ended_ts"], T0)
+        rec = self.eng.store.get_finish_record(jid)
+        self.assertEqual(rec["end_result"], "FAILED")
+        self.assertEqual(rec["origin"], "LIVE")
+
+    def test_concurrent_opposite_finish_keeps_first_result_and_single_event(self):
+        jid = self._running_job_id()
+        outcomes: list[dict] = []
+
+        def worker(result: str):
+            outcomes.append(self.eng.finish_job(jid, result))
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(worker, "SUCCEEDED"), pool.submit(worker, "FAILED")]
+            for f in futs:
+                f.result()
+
+        job = self.eng.cluster.get_job(jid)
+        # 集群只可能翻转一次；两个请求报告的结果都必须等于集群首次结果
+        self.assertIn(job["end_result"], ("SUCCEEDED", "FAILED"))
+        self.assertEqual({o["reported_result"] for o in outcomes}, {job["end_result"]})
+        self.assertEqual(sum(1 for o in outcomes if o["transitioned"]), 1)
+        self.assertEqual(sum(1 for o in outcomes if o["conflict"]), 1)
+
+        # 控制库只有一条结束日志、事件流只有一条结束记录，且与集群结果相符
+        recs = [r for r in self._finish_events(jid)
+                if "结束" in r["message"] or "补记" in r["message"]]
+        self.assertEqual(len(recs), 1, recs)
+        self.assertIn(job["end_result"], recs[0]["message"])
+        self.assertEqual(
+            self.eng.store.get_finish_record(jid)["end_result"], job["end_result"]
+        )
+
+    def test_later_request_reports_original_result_no_new_event(self):
+        jid = self._running_job_id()
+        first = self.eng.finish_job(jid, "SUCCEEDED")
+        self.assertTrue(first["transitioned"])
+        # 后续相反请求：不翻转、只报告原结果、不新增事件
+        second = self.eng.finish_job(jid, "FAILED")
+        self.assertFalse(second["transitioned"])
+        self.assertTrue(second["conflict"])
+        self.assertEqual(second["reported_result"], "SUCCEEDED")
+        third = self.eng.finish_job(jid, "SUCCEEDED")
+        self.assertFalse(third["transitioned"])
+        self.assertFalse(third["conflict"])
+        job = self.eng.cluster.get_job(jid)
+        self.assertEqual(job["status"], "SUCCEEDED")
+        self.assertEqual(job["ended_ts"], T0)  # 模拟结束时间也是首次的
+        recs = [r for r in self._finish_events(jid)
+                if "结束" in r["message"] or "补记" in r["message"]]
+        self.assertEqual(len(recs), 1)
+
+    def test_control_write_failure_then_backfill_after_recovery(self):
+        jid = self._running_job_id()
+        original_add_event = self.eng.store.add_event
+
+        def failing_add_event(conn, **kwargs):
+            if "结束 Job" in kwargs.get("message", ""):
+                raise sqlite3.OperationalError("simulated control db disk I/O error")
+            return original_add_event(conn, **kwargs)
+
+        # 控制库写入失败：集群已结束，接口抛可重试异常
+        self.eng.store.add_event = failing_add_event
+        with self.assertRaises(Exception) as ctx:
+            self.eng.finish_job(jid, "SUCCEEDED")
+        self.eng.store.add_event = original_add_event
+        self.assertIn("可", str(ctx.exception))  # 可重试/可补记提示
+
+        # 集群真相已落盘，控制库缺日志
+        job = self.eng.cluster.get_job(jid)
+        self.assertEqual(job["status"], "SUCCEEDED")
+        self.assertIsNone(self.eng.store.get_finish_record(jid))
+        st = self.eng.state()
+        pending = [j for j in st["recent_jobs"] if j["job_id"] == jid][0]
+        self.assertTrue(pending["finish_pending_backfill"])
+        self.assertEqual(st["stats"]["finish_pending_backfill"], 1)
+
+        # 恢复后补记：幂等，事件流只补一条与集群结果相符的记录
+        out = self.eng.backfill_finish(jid)
+        self.assertTrue(out["record_inserted"])
+        again = self.eng.backfill_finish(jid)
+        self.assertFalse(again["record_inserted"])
+        rec = self.eng.store.get_finish_record(jid)
+        self.assertEqual(rec["end_result"], "SUCCEEDED")
+        self.assertEqual(rec["ended_ts"], job["ended_ts"])
+        self.assertEqual(rec["origin"], "BACKFILL")
+        recs = [r for r in self._finish_events(jid)
+                if "结束" in r["message"] or "补记" in r["message"]]
+        self.assertEqual(len(recs), 1)
+        self.assertIn("SUCCEEDED", recs[0]["message"])
+        self.assertEqual(self.eng.state()["stats"]["finish_pending_backfill"], 0)
+
+    def test_missing_control_log_does_not_block_next_shift_in_window(self):
+        jid = self._running_job_id()
+        original_add_event = self.eng.store.add_event
+
+        def failing_add_event(conn, **kwargs):
+            if "结束 Job" in kwargs.get("message", ""):
+                raise sqlite3.OperationalError("simulated control db failure")
+            return original_add_event(conn, **kwargs)
+
+        self.eng.store.add_event = failing_add_event
+        with self.assertRaises(Exception):
+            self.eng.finish_job(jid, "SUCCEEDED")
+        self.eng.store.add_event = original_add_event
+        # 控制库日志缺失，但集群已释放同库 RUNNING 占用
+        self.assertIsNone(self.eng.cluster.find_running(REPO))
+
+        # 下一班在补跑窗口内仍可开跑，无需等日志补齐
+        self.eng.advance_clock(600)       # 10:10 到点
+        out = self.eng.run_scheduling(REPO)
+        self.assertEqual(len(out["created"]), 1)
+        self.assertEqual(len(self.alpha_jobs()), 2)
+
+        # 事后再补记，不影响已建的新班
+        bf = self.eng.backfill_finish(jid)
+        self.assertTrue(bf["record_inserted"])
+
+    def test_backfill_survives_restart_and_legacy_migration(self):
+        jid = self._running_job_id()
+        # 模拟“老版本”：直接在集群结束，控制库完全没有结束日志
+        job, transitioned = self.eng.cluster.finish_job(jid, T0 + 30, "FAILED")
+        self.assertTrue(transitioned)
+
+        # 重启（新建 Engine 指向同批文件）：迁移占位后页面仍提示可补记
+        eng2 = Engine(
+            Path(self._tmp.name) / "drill.db",
+            Path(self._tmp.name) / "cluster.db",
+        )
+        st = eng2.state()
+        pending = [j for j in st["recent_jobs"] if j["job_id"] == jid][0]
+        self.assertTrue(pending["finish_pending_backfill"])
+        rec = eng2.store.get_finish_record(jid)
+        self.assertEqual(rec["origin"], "MIGRATED")
+
+        # 网页补记成功，结果以集群首次写下的 FAILED 为准
+        out = eng2.backfill_finish(jid)
+        self.assertTrue(out["record_inserted"])
+        rec2 = eng2.store.get_finish_record(jid)
+        self.assertEqual(rec2["origin"], "BACKFILL")
+        self.assertEqual(rec2["end_result"], "FAILED")
+        self.assertEqual(rec2["ended_ts"], T0 + 30)
+        self.assertEqual(eng2.state()["stats"]["finish_pending_backfill"], 0)
+
+    def test_backfill_all_pending_covers_migrated_placeholder(self):
+        # 集群直接结束、控制库无日志，重启后产生 MIGRATED 占位
+        jid = self._running_job_id()
+        self.eng.cluster.finish_job(jid, T0 + 15, "SUCCEEDED")
+        eng2 = Engine(
+            Path(self._tmp.name) / "drill.db",
+            Path(self._tmp.name) / "cluster.db",
+        )
+        self.assertEqual(eng2.store.get_finish_record(jid)["origin"], "MIGRATED")
+        self.assertEqual(eng2.state()["stats"]["finish_pending_backfill"], 1)
+
+        # 一键补记必须把 MIGRATED 占位升级为正式 BACKFILL 日志
+        out = eng2.backfill_all_pending()
+        self.assertEqual(out["backfilled"], [jid])
+        rec = eng2.store.get_finish_record(jid)
+        self.assertEqual(rec["origin"], "BACKFILL")
+        self.assertEqual(rec["end_result"], "SUCCEEDED")
+        self.assertEqual(eng2.state()["stats"]["finish_pending_backfill"], 0)
+        # 再次一键补记：幂等无新增
+        self.assertEqual(eng2.backfill_all_pending()["backfilled"], [])
 
 
 if __name__ == "__main__":

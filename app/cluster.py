@@ -286,9 +286,17 @@ class ClusterDB:
 
     def finish_job(
         self, job_id: str, sim_now_ts: int, result: str = "SUCCEEDED"
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """幂等结束 Job，返回 (最新 Job dict, 本次是否真的从 RUNNING 翻转)。
+
+        - Job 不存在：(None, False)；
+        - Job 已结束：原样返回集群首次写下的结果与 ended_ts，transitioned=False；
+        - Job 在运行：以本事务读到的模拟时间写下 ended_ts/end_result，transitioned=True。
+        并发相反请求由 BEGIN IMMEDIATE 串行化，只有第一个事务能翻转。
+        """
         assert result in ("SUCCEEDED", "FAILED")
         conn = self.connect()
+        transitioned = False
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -296,16 +304,17 @@ class ClusterDB:
             ).fetchone()
             if row is None:
                 conn.execute("ROLLBACK")
-                return None
+                return None, False
             if row["status"] != "RUNNING":
                 conn.execute("COMMIT")
-                return _row_to_dict(row)
+                return _row_to_dict(row), False
             conn.execute(
                 "UPDATE jobs SET status=?, ended_ts=?, end_result=? WHERE job_id=?",
                 (result, int(sim_now_ts), result, job_id),
             )
+            transitioned = True
             conn.execute("COMMIT")
-            return self.get_job(job_id)
+            return self.get_job(job_id), True
         except Exception:
             try:
                 conn.execute("ROLLBACK")

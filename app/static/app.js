@@ -55,7 +55,9 @@ async function api(path, body) {
   if (!res.ok || !data || data.ok === false) {
     const msg = (data && data.message) ? data.message : `请求失败 HTTP ${res.status}`;
     toast(msg, true);
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.payload = data;
+    throw err;
   }
   if (data.state) { STATE = data.state; render(); }
   return data;
@@ -80,8 +82,33 @@ window.advanceCustom = () => {
 };
 window.runScheduling = (repoId) =>
   api("/api/scheduler/run", repoId ? { repo_id: repoId } : {}).catch(() => {});
-window.finishJob = (jobId) =>
-  api(`/api/jobs/${encodeURIComponent(jobId)}/finish`, { result: "SUCCEEDED" }).catch(() => {});
+// 值班员必须明确选择成功 / 失败；结束结果以集群首次写下的为准
+window.finishJob = (jobId, result) =>
+  api(`/api/jobs/${encodeURIComponent(jobId)}/finish`, { result })
+    .then((data) => {
+      if (data.conflict) {
+        toast(`该 Job 已在集群结束为 ${data.reported_result}，以首次结果为准；已忽略本次相反请求`);
+      } else if (!data.transitioned) {
+        toast(`Job 此前已结束（${data.reported_result}），本次为重复请求，未重复记账`);
+      } else {
+        toast(`Job 已结束：${data.reported_result}`);
+      }
+    })
+    .catch((e) => {
+      // 控制库写入失败（可重试）：集群结果已落盘，刷新后可在页面补记
+      if (e.payload && e.payload.retryable) {
+        toast(`控制库日志写入失败，集群结果已保存；恢复后请点“补记结束日志”重试`, true);
+        loadState();
+      }
+    });
+window.backfillJob = (jobId) =>
+  api(`/api/jobs/${encodeURIComponent(jobId)}/backfill`, {})
+    .then((data) => toast(data.record_inserted ? "已补记结束日志（事件流新增一条）" : "该 Job 已有结束日志，无需重复补记"))
+    .catch(() => loadState());
+window.backfillAllPending = () =>
+  api("/api/jobs/backfill-pending", {})
+    .then((data) => toast(`补记完成：新增 ${data.backfilled.length} 条结束日志`))
+    .catch(() => loadState());
 window.lookupShift = (sid) =>
   api(`/api/shifts/${sid}/lookup`, {}).catch(() => {});
 window.reconcile = () => api("/api/reconcile", {}).catch(() => {});
@@ -153,7 +180,12 @@ function renderRepos() {
           ${r.running_job_id
             ? `当前占用：<span class="mono"><b>${esc(r.running_job_id)}</b></span>
                <span class="badge blue running"><span class="dot"></span>运行中</span>
-               <button class="btn small danger" onclick="finishJob('${esc(r.running_job_id)}')">结束 Job</button>`
+               <span class="finish-group">
+                 <button class="btn small ok" title="结束并标记成功"
+                   onclick="finishJob('${esc(r.running_job_id)}', 'SUCCEEDED')">结束 · 成功</button>
+                 <button class="btn small danger" title="结束并标记失败"
+                   onclick="finishJob('${esc(r.running_job_id)}', 'FAILED')">结束 · 失败</button>
+               </span>`
             : `<span style="color:var(--green)">● 集群侧当前无 RUNNING Job</span>`}
         </div>
         <div class="fault-row">
@@ -186,7 +218,8 @@ function renderStats() {
     <span class="stat">等待 <b style="color:var(--primary)">${st.waiting}</b></span>
     <span class="stat">跳过 <b style="color:var(--red)">${st.skipped}</b></span>
     <span class="stat">未到点 ${st.upcoming}</span>
-    <span class="stat">运行中 Job <b>${st.running_jobs}</b></span>`;
+    <span class="stat">运行中 Job <b>${st.running_jobs}</b></span>
+    <span class="stat">待补记日志 <b style="color:var(--amber)">${st.finish_pending_backfill || 0}</b></span>`;
 }
 
 function renderLostBanner() {
@@ -197,6 +230,17 @@ function renderLostBanner() {
   el.innerHTML = `
     <span>⚠ 有 ${n} 个班存在“回执丢失/未确认”记录 —— 集群原 Job 仍可按幂等键查回（超期也能查）。</span>
     <button class="btn small" style="background:#fff" onclick="reconcile()">⟲ 立即全部查回</button>`;
+}
+
+function renderBackfillBanner() {
+  const el = document.getElementById("backfill-banner");
+  const n = STATE.stats.finish_pending_backfill || 0;
+  if (!n) { el.classList.add("hidden"); return; }
+  el.classList.remove("hidden");
+  el.innerHTML = `
+    <span>⚠ 有 ${n} 个 Job 已在集群结束，但控制库还没有结束日志（可能是当时写入失败）。
+      结果与模拟结束时间以集群首次写下的为准，可随时补记（刷新页面/服务重启后仍可补）。</span>
+    <button class="btn small" style="background:#fff" onclick="backfillAllPending()">⟲ 一键补记全部</button>`;
 }
 
 function renderShifts() {
@@ -241,7 +285,12 @@ function renderShifts() {
     if (due && s.status === "WAITING")
       ops.push(`<button class="btn small primary" onclick="runScheduling('${esc(s.repo_id)}')">触发调度</button>`);
     if (s.linked_job && s.linked_job.status === "RUNNING")
-      ops.push(`<button class="btn small danger" onclick="finishJob('${esc(s.linked_job.job_id)}')">结束 Job</button>`);
+      ops.push(`<span class="finish-group">
+        <button class="btn small ok" onclick="finishJob('${esc(s.linked_job.job_id)}', 'SUCCEEDED')">结束 · 成功</button>
+        <button class="btn small danger" onclick="finishJob('${esc(s.linked_job.job_id)}', 'FAILED')">结束 · 失败</button>
+      </span>`);
+    if (s.linked_job && s.linked_job.status !== "RUNNING" && s.linked_job.finish_pending_backfill)
+      ops.push(`<button class="btn small warn-outline" onclick="backfillJob('${esc(s.linked_job.job_id)}')">补记结束日志</button>`);
     if (due && s.can_lookup)
       ops.push(`<button class="btn small ${s.pending_lost_receipt ? "warn-outline" : ""}"
                   onclick="lookupShift(${s.id})">查回集群 Job</button>`);
@@ -266,14 +315,30 @@ function renderShifts() {
 }
 
 function renderClusterJobs() {
-  document.getElementById("cluster-tbody").innerHTML = STATE.recent_jobs.map((j) => `
+  document.getElementById("cluster-tbody").innerHTML = STATE.recent_jobs.map((j) => {
+    let logCell;
+    if (j.status === "RUNNING") {
+      logCell = '<span class="deadline">运行中，尚无结束日志</span>';
+    } else if (j.finish_pending_backfill) {
+      logCell = `<span class="badge amber"><span class="dot"></span>控制库缺结束日志 · 可补记</span>
+        <div style="height:4px"></div>
+        <button class="btn small warn-outline" onclick="backfillJob('${esc(j.job_id)}')">补记结束日志</button>`;
+    } else {
+      logCell = '<span class="badge green"><span class="dot"></span>已记录</span>';
+    }
+    return `
     <tr>
       <td class="mono">${esc(j.job_id)}</td>
       <td>${esc(j.repo_id)}</td>
       <td>${jobStatusBadge(j)}</td>
-      <td class="mono" style="white-space:nowrap">${fmtShort(j.created_ts)}</td>
+      <td class="mono" style="white-space:nowrap">
+        创建 ${fmtShort(j.created_ts)}<br>
+        <span class="deadline">结束 ${fmtShort(j.ended_ts)}</span>
+      </td>
+      <td>${logCell}</td>
       <td class="mono" style="font-size:11px;color:var(--muted)" title="${esc(j.idempotency_key)}">${esc(j.idempotency_key)}</td>
-    </tr>`).join("");
+    </tr>`;
+  }).join("");
 }
 
 function renderEvents() {
@@ -298,6 +363,7 @@ function render() {
   renderTabs();
   renderStats();
   renderLostBanner();
+  renderBackfillBanner();
   renderShifts();
   renderClusterJobs();
   renderEvents();

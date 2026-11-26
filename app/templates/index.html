@@ -51,6 +51,7 @@
   </section>
 
   <div id="lost-banner" class="lost-banner hidden"></div>
+  <div id="backfill-banner" class="backfill-banner hidden"></div>
 
   <details class="panel guide" open>
     <summary>演练脚本（建议按此验证两条关键路径）</summary>
@@ -59,6 +60,8 @@
       <li><b>超期等待 → 跳过：</b>保持前班运行，把时钟推进到 10:13 之后并触发，本班记“已跳过（前班未结束/满 3 分钟）”。</li>
       <li><b>丢回执 + 超期 + 查回：</b>在某个备份库卡片上“布置一次性丢回执”，在窗口内触发调度：集群 Job 已建但页面拿不到 ID；把时钟推过 3 分钟再触发，班次记跳过且标红“回执丢失”；点“查回集群 Job”或“一键查回”，即可按幂等键找回集群原始 Job，班次转为“已建（查回）”。</li>
       <li><b>并发：</b>可对同一时刻连续/并发点多次“触发调度”，或用仓库中的 tests/e2e_http.py 并发打接口；每班仍至多一个 Job，同库至多一个 RUNNING。</li>
+      <li><b>结束 Job（成功/失败二选一）：</b>运行中的 Job 有“结束 · 成功 / 结束 · 失败”两个按钮，值班员必须明确选择。同一 Job 并发或重复收到相反的结束请求时，<b>以集群首次写下的结果和模拟结束时间为准</b>：后续请求只报告原结果，事件流只保留一条与之相符的结束记录。</li>
+      <li><b>控制库写入失败 → 可补记：</b>若集群已结束 Job、控制库却没写成结束日志，页面会提示“可重试/可补记”；刷新页面或服务重启后，仍可在集群 Job 表点“补记结束日志”（或一键补记）。控制库恢复可写后，同库下一班在补跑窗口内仍可开跑，无需等日志补齐。</li>
     </ol>
   </details>
 
@@ -86,11 +89,11 @@
   <div class="bottom-grid">
     <section class="panel">
       <div class="panel-head"><h2>模拟集群 Job 列表（独立 SQLite）</h2>
-        <span class="hint">这是 cluster.db 的原始记录，回执丢了这里也在</span>
+        <span class="hint">这是 cluster.db 的原始记录，回执丢了这里也在；结束结果以集群首次写下的为准</span>
       </div>
       <div class="table-wrap small">
         <table class="shift-table">
-          <thead><tr><th>Job ID</th><th>备份库</th><th>状态</th><th>实际创建(模拟)</th><th>幂等键</th></tr></thead>
+          <thead><tr><th>Job ID</th><th>备份库</th><th>状态</th><th>创建 / 结束(模拟)</th><th>控制库结束日志</th><th>幂等键</th></tr></thead>
           <tbody id="cluster-tbody"></tbody>
         </table>
       </div>
